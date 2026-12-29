@@ -1,0 +1,383 @@
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index 46f9ff4..f7229de 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -1,3 +1,5 @@
++#include <algorithm>
++
+ #include "dxvk_options.h"
+ 
+ namespace dxvk {
+@@ -9,6 +11,9 @@ namespace dxvk {
+     useRawSsbo            = config.getOption<Tristate>("dxvk.useRawSsbo",             Tristate::Auto);
+     shrinkNvidiaHvvHeap   = config.getOption<Tristate>("dxvk.shrinkNvidiaHvvHeap",    Tristate::Auto);
+     hud                   = config.getOption<std::string>("dxvk.hud", "");
++
++    upscaleScale          = std::clamp(config.getOption<float>("dxvk.upscaleScale",     1.0f), 0.5f, 1.0f);
++    upscaleSharpness      = std::clamp(config.getOption<float>("dxvk.upscaleSharpness", 0.5f), 0.0f, 1.0f);
+     enableAsync           = config.getOption<bool>    ("dxvk.enableAsync",            false);
+     numAsyncThreads       = config.getOption<int32_t> ("dxvk.numAsyncThreads",        0);
+   }
+diff --git a/src/dxvk/dxvk_options.h b/src/dxvk/dxvk_options.h
+index 6398e9d..cd6b8ab 100644
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -33,6 +33,12 @@ namespace dxvk {
+ 
+     /// HUD elements
+     std::string hud;
++
++    /// Internal render scale, 0.5 to 1.0 (1.0 = upscaling off)
++    float upscaleScale;
++
++    /// RCAS sharpening strength, 0.0 (off) to 1.0 (maximum)
++    float upscaleSharpness;
+   };
+ 
+ }
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index c17bd6d..8e17eea 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -51,6 +51,10 @@ dxvk_shaders = files([
+   'shaders/dxvk_unpack_d24s8.comp',
+   'shaders/dxvk_unpack_d32s8.comp',
+ 
++  'shaders/dxvk_upscale_vert.vert',
++  'shaders/dxvk_upscale_easu.frag',
++  'shaders/dxvk_upscale_rcas.frag',
++
+   'hud/shaders/hud_graph_frag.frag',
+   'hud/shaders/hud_graph_vert.vert',
+ 
+diff --git a/src/dxvk/shaders/dxvk_upscale_easu.frag b/src/dxvk/shaders/dxvk_upscale_easu.frag
+new file mode 100644
+index 0000000..25d7835
+--- /dev/null
++++ b/src/dxvk/shaders/dxvk_upscale_easu.frag
+@@ -0,0 +1,159 @@
++#version 450
++
++// FSR 1.0 EASU, fragment shader port of ffx_fsr1.h
++// Copyright (c) 2021 Advanced Micro Devices, Inc. MIT license.
++//
++// Coordinates and edge analysis stay in highp (fp32). Colors and the
++// 12-tap filter use mediump, which the driver MAY run as fp16.
++
++precision highp float;
++precision highp int;
++
++layout(binding = 0) uniform sampler2D s_image;
++
++layout(location = 0) out mediump vec4 o_color;
++
++layout(push_constant)
++uniform easu_info_t {
++  ivec2 src_offset;   // origin of the source rect, in texels
++  ivec2 src_extent;   // size of the source rect (render resolution)
++  ivec2 dst_extent;   // size of the render target (output resolution)
++};
++
++// Accumulates direction and edge length for one of the 4 nearest texels
++void easuSet(
++    inout vec2 dir, inout float len, float w,
++    float lA, float lB, float lC, float lD, float lE) {
++  //    lA
++  // lB lC lD
++  //    lE
++  float dirX = lD - lB;
++  float lenX = max(abs(lD - lC), abs(lC - lB));
++  lenX = clamp(abs(dirX) / max(lenX, 1.0 / 32768.0), 0.0, 1.0);
++
++  float dirY = lE - lA;
++  float lenY = max(abs(lE - lC), abs(lC - lA));
++  lenY = clamp(abs(dirY) / max(lenY, 1.0 / 32768.0), 0.0, 1.0);
++
++  dir += vec2(dirX, dirY) * w;
++  len += (lenX * lenX + lenY * lenY) * w;
++}
++
++// One tap of the rotated, anisotropic Lanczos2 approximation
++void easuTap(
++    inout mediump vec3 aC, inout mediump float aW,
++    vec2 offset, vec2 dir, vec2 len2,
++    mediump float lob, mediump float clp, mediump vec3 color) {
++  vec2 v = vec2(
++    dot(offset, dir),
++    dot(offset, vec2(-dir.y, dir.x))) * len2;
++
++  mediump float d2 = min(dot(v, v), clp);
++  mediump float wB = 0.4 * d2 - 1.0;
++  mediump float wA = lob * d2 - 1.0;
++  wB *= wB;
++  wA *= wA;
++  wB = 1.5625 * wB - 0.5625;
++  mediump float w = wB * wA;
++
++  aC += color * w;
++  aW += w;
++}
++
++void main() {
++  vec2 pp = gl_FragCoord.xy * vec2(src_extent) / vec2(dst_extent) - 0.5;
++  vec2 fp = floor(pp);
++  pp -= fp;
++
++  //    b c
++  //  e f g h
++  //  i j k l
++  //    n o
++  vec2 rcpSize = 1.0 / vec2(textureSize(s_image, 0));
++  vec2 base = fp + vec2(src_offset);
++
++  vec2 p0 = (base + vec2(1.0, -1.0)) * rcpSize;
++  vec2 p1 = (base + vec2(0.0,  1.0)) * rcpSize;
++  vec2 p2 = (base + vec2(2.0,  1.0)) * rcpSize;
++  vec2 p3 = (base + vec2(1.0,  3.0)) * rcpSize;
++
++  // 12 gathers instead of 12 full RGBA fetches
++  mediump vec4 bczzR = textureGather(s_image, p0, 0);
++  mediump vec4 bczzG = textureGather(s_image, p0, 1);
++  mediump vec4 bczzB = textureGather(s_image, p0, 2);
++  mediump vec4 ijfeR = textureGather(s_image, p1, 0);
++  mediump vec4 ijfeG = textureGather(s_image, p1, 1);
++  mediump vec4 ijfeB = textureGather(s_image, p1, 2);
++  mediump vec4 klhgR = textureGather(s_image, p2, 0);
++  mediump vec4 klhgG = textureGather(s_image, p2, 1);
++  mediump vec4 klhgB = textureGather(s_image, p2, 2);
++  mediump vec4 zzonR = textureGather(s_image, p3, 0);
++  mediump vec4 zzonG = textureGather(s_image, p3, 1);
++  mediump vec4 zzonB = textureGather(s_image, p3, 2);
++
++  // Approximate luma * 2
++  mediump vec4 bczzL = bczzB * 0.5 + (bczzR * 0.5 + bczzG);
++  mediump vec4 ijfeL = ijfeB * 0.5 + (ijfeR * 0.5 + ijfeG);
++  mediump vec4 klhgL = klhgB * 0.5 + (klhgR * 0.5 + klhgG);
++  mediump vec4 zzonL = zzonB * 0.5 + (zzonR * 0.5 + zzonG);
++
++  float bL = bczzL.x, cL = bczzL.y;
++  float iL = ijfeL.x, jL = ijfeL.y, fL = ijfeL.z, eL = ijfeL.w;
++  float kL = klhgL.x, lL = klhgL.y, hL = klhgL.z, gL = klhgL.w;
++  float oL = zzonL.z, nL = zzonL.w;
++
++  vec2 dir = vec2(0.0);
++  float len = 0.0;
++  easuSet(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);
++  easuSet(dir, len,        pp.x  * (1.0 - pp.y), cL, fL, gL, hL, kL);
++  easuSet(dir, len, (1.0 - pp.x) *        pp.y,  fL, iL, jL, kL, nL);
++  easuSet(dir, len,        pp.x  *        pp.y,  gL, jL, kL, lL, oL);
++
++  float dirR = dot(dir, dir);
++  bool zro = dirR < 1.0 / 32768.0;
++  dirR = zro ? 1.0 : inversesqrt(dirR);
++  dir.x = zro ? 1.0 : dir.x;
++  dir *= dirR;
++
++  len *= 0.5;
++  len *= len;
++
++  float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
++  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
++  mediump float lob = 0.5 - 0.29 * len;
++  mediump float clp = 1.0 / lob;
++
++  mediump vec3 b = vec3(bczzR.x, bczzG.x, bczzB.x);
++  mediump vec3 c = vec3(bczzR.y, bczzG.y, bczzB.y);
++  mediump vec3 i = vec3(ijfeR.x, ijfeG.x, ijfeB.x);
++  mediump vec3 j = vec3(ijfeR.y, ijfeG.y, ijfeB.y);
++  mediump vec3 f = vec3(ijfeR.z, ijfeG.z, ijfeB.z);
++  mediump vec3 e = vec3(ijfeR.w, ijfeG.w, ijfeB.w);
++  mediump vec3 k = vec3(klhgR.x, klhgG.x, klhgB.x);
++  mediump vec3 l = vec3(klhgR.y, klhgG.y, klhgB.y);
++  mediump vec3 h = vec3(klhgR.z, klhgG.z, klhgB.z);
++  mediump vec3 g = vec3(klhgR.w, klhgG.w, klhgB.w);
++  mediump vec3 o = vec3(zzonR.z, zzonG.z, zzonB.z);
++  mediump vec3 n = vec3(zzonR.w, zzonG.w, zzonB.w);
++
++  mediump vec3 aC = vec3(0.0);
++  mediump float aW = 0.0;
++  easuTap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);
++  easuTap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);
++  easuTap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);
++  easuTap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);
++  easuTap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);
++  easuTap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);
++  easuTap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);
++  easuTap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);
++  easuTap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);
++  easuTap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);
++  easuTap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
++  easuTap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
++
++  // Dering: clamp to the range of the 4 nearest texels
++  mediump vec3 min4 = min(min(f, g), min(j, k));
++  mediump vec3 max4 = max(max(f, g), max(j, k));
++
++  o_color = vec4(clamp(aC / aW, min4, max4), 1.0);
++}
+diff --git a/src/dxvk/shaders/dxvk_upscale_rcas.frag b/src/dxvk/shaders/dxvk_upscale_rcas.frag
+new file mode 100644
+index 0000000..eb8c896
+--- /dev/null
++++ b/src/dxvk/shaders/dxvk_upscale_rcas.frag
+@@ -0,0 +1,67 @@
++#version 450
++
++// FSR 1.0 RCAS, fragment shader port of ffx_fsr1.h
++// Copyright (c) 2021 Advanced Micro Devices, Inc. MIT license.
++// Also applies the gamma ramp, like dxvk_present_frag does.
++
++precision highp float;
++precision highp int;
++
++layout(constant_id = 1) const bool s_gamma_bound = true;
++
++layout(binding = 0) uniform sampler2D s_image;
++layout(binding = 1) uniform sampler1D s_gamma;
++
++layout(location = 0) out mediump vec4 o_color;
++
++layout(push_constant)
++uniform rcas_info_t {
++  ivec2 dst_offset;   // origin of the destination rect on the swap image
++  float sharpness;    // linear lobe scale: 0 = none, 1 = maximum
++};
++
++mediump vec3 fetch(ivec2 coord) {
++  ivec2 limit = textureSize(s_image, 0) - 1;
++  return texelFetch(s_image, clamp(coord, ivec2(0), limit), 0).rgb;
++}
++
++void main() {
++  ivec2 coord = ivec2(gl_FragCoord.xy) - dst_offset;
++
++  //    b
++  //  d e f
++  //    h
++  mediump vec3 e = fetch(coord);
++
++  if (sharpness > 0.0) {
++    mediump vec3 b = fetch(coord + ivec2( 0, -1));
++    mediump vec3 d = fetch(coord + ivec2(-1,  0));
++    mediump vec3 f = fetch(coord + ivec2( 1,  0));
++    mediump vec3 h = fetch(coord + ivec2( 0,  1));
++
++    mediump vec3 mn4 = min(min(b, d), min(f, h));
++    mediump vec3 mx4 = max(max(b, d), max(f, h));
++
++    // Largest negative lobe that does not clip. The guards avoid 0/0
++    // and stay above the smallest normal fp16 value.
++    mediump vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1.0e-4));
++    mediump vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-1.0e-4));
++    mediump vec3 lobeRGB = max(-hitMin, hitMax);
++
++    // 0.1875 = FSR_RCAS_LIMIT
++    mediump float lobe = max(-0.1875,
++      min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharpness;
++
++    e = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
++  }
++
++  o_color = vec4(e, 1.0);
++
++  if (s_gamma_bound) {
++    o_color = vec4(
++      texture(s_gamma, o_color.r).r,
++      texture(s_gamma, o_color.g).g,
++      texture(s_gamma, o_color.b).b,
++      o_color.a);
++  }
++}
+diff --git a/src/dxvk/shaders/dxvk_upscale_vert.vert b/src/dxvk/shaders/dxvk_upscale_vert.vert
+new file mode 100644
+index 0000000..2598dbc
+--- /dev/null
++++ b/src/dxvk/shaders/dxvk_upscale_vert.vert
+@@ -0,0 +1,12 @@
++#version 450
++
++// Full-screen triangle, no vertex buffer. vkCmdDraw(3, 1, 0, 0).
++// The fragment shaders only use gl_FragCoord, so there are no varyings.
++
++void main() {
++  vec2 coord = vec2(
++    float(gl_VertexIndex & 2),
++    float(gl_VertexIndex & 1) * 2.0f);
++
++  gl_Position = vec4(-1.0f + 2.0f * coord, 0.0f, 1.0f);
++}
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+index 860debf..a933694 100644
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -2,6 +2,7 @@
+ #include <fstream>
+ #include <sstream>
+ #include <iostream>
++#include <locale>
+ #include <regex>
+ #include <utility>
+ 
+@@ -791,6 +792,28 @@ namespace dxvk {
+   }
+ 
+ 
++  bool Config::parseOptionValue(
++    const std::string&  value,
++          float&        result) {
++    if (value.empty())
++      return false;
++
++    // Classic locale: "0.75" is parsed the same way on a pt-BR system
++    std::istringstream stream(value);
++    stream.imbue(std::locale::classic());
++
++    float parsed = 0.0f;
++    stream >> parsed;
++
++    // Reject trailing garbage such as "0,75" or "0.75x"
++    if (stream.fail() || !stream.eof())
++      return false;
++
++    result = parsed;
++    return true;
++  }
++
++
+   template<typename I, typename V>
+   bool Config::parseStringOption(
+           std::string   str,
+diff --git a/src/util/config/config.h b/src/util/config/config.h
+index f947272..a5637b7 100644
+--- a/src/util/config/config.h
++++ b/src/util/config/config.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <string>
+ #include <unordered_map>
+ 
+@@ -127,6 +128,10 @@ namespace dxvk {
+       const std::string&  value,
+             Tristate&     result);
+ 
++    static bool parseOptionValue(
++      const std::string&  value,
++            float&        result);
++
+     template<typename I, typename V>
+     static bool parseStringOption(
+             std::string   str,
+diff --git a/src/util/util_bit.h b/src/util/util_bit.h
+index 7682ace..44dc6dd 100644
+--- a/src/util/util_bit.h
++++ b/src/util/util_bit.h
+@@ -5,6 +5,7 @@
+ #pragma push_macro("_WIN32")
+ #undef _WIN32
+ #endif
++#include <cstdint>
+ #include <x86intrin.h>
+ #if defined(__WINE__) && defined(__clang__)
+ #pragma pop_macro("_WIN32")
